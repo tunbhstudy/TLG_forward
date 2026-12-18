@@ -77,10 +77,56 @@ function keywordMatchesText(lowerText, keyword, wholeWord = false) {
 }
 
 /**
- * Kiểm tra văn bản có thỏa bộ lọc Whitelist/Blacklist hay không (Blacklist ưu tiên hơn Whitelist).
+ * Phân loại tin nhắn không có chữ (caption rỗng) là chỉ có hình ảnh, chỉ có video hay pha trộn cả hai.
  */
-function matchesKeywordFilter(text, includeKeywords, excludeKeywords, wholeWord = false) {
-  const lowerText = String(text || "").toLowerCase();
+function classifyMediaOnly(messages, rawText) {
+  if (String(rawText || "").trim() !== "") {
+    return { isPhotoOnly: false, isVideoOnly: false, isMixedMediaOnly: false };
+  }
+  let hasPhoto = false;
+  let hasVideo = false;
+  let hasOtherMedia = false;
+
+  // Kiểm tra từng phần tử media (hỗ trợ cả tin đơn và album nhiều tệp)
+  for (const m of messages || []) {
+    if (!m || !m.media) continue;
+    const doc = m.media.document;
+    const mime = String(doc?.mimeType || "").toLowerCase();
+    const isVidAttr = Boolean(
+      doc && (doc.attributes || []).some((a) => a.className === "DocumentAttributeVideo")
+    );
+    if (m.media.photo || mime.startsWith("image/")) {
+      hasPhoto = true;
+    } else if (mime.startsWith("video/") || isVidAttr) {
+      hasVideo = true;
+    } else {
+      hasOtherMedia = true;
+    }
+  }
+
+  if (hasOtherMedia) {
+    return { isPhotoOnly: false, isVideoOnly: false, isMixedMediaOnly: false };
+  }
+  return {
+    isPhotoOnly: hasPhoto && !hasVideo,
+    isVideoOnly: hasVideo && !hasPhoto,
+    isMixedMediaOnly: hasPhoto && hasVideo,
+  };
+}
+
+/**
+ * Kiểm tra văn bản có thỏa bộ lọc Whitelist/Blacklist hay không (Blacklist ưu tiên hơn Whitelist),
+ * đồng thời hỗ trợ cho phép riêng tin chỉ có ảnh hoặc chỉ có video (không chữ) vượt qua Whitelist.
+ */
+function matchesKeywordFilter(
+  text,
+  includeKeywords,
+  excludeKeywords,
+  wholeWord = false,
+  mediaOnlyFlags = null
+) {
+  const trimmedText = String(text || "").trim();
+  const lowerText = trimmedText.toLowerCase();
   const excludes = parseKeywordList(excludeKeywords);
   const includes = parseKeywordList(includeKeywords);
 
@@ -91,8 +137,23 @@ function matchesKeywordFilter(text, includeKeywords, excludeKeywords, wholeWord 
     }
   }
 
-  // Kiểm tra danh sách bắt buộc: nếu có cấu hình thì phải chứa ít nhất 1 từ khóa
+  // Kiểm tra danh sách bắt buộc: nếu có cấu hình thì phải chứa ít nhất 1 từ khóa (trừ khi bật ngoại lệ ảnh/video không chữ)
   if (includes.length > 0) {
+    if (!trimmedText && mediaOnlyFlags) {
+      if (mediaOnlyFlags.isPhotoOnly && mediaOnlyFlags.allowPhotoOnly) {
+        return { pass: true };
+      }
+      if (mediaOnlyFlags.isVideoOnly && mediaOnlyFlags.allowVideoOnly) {
+        return { pass: true };
+      }
+      if (
+        mediaOnlyFlags.isMixedMediaOnly &&
+        mediaOnlyFlags.allowPhotoOnly &&
+        mediaOnlyFlags.allowVideoOnly
+      ) {
+        return { pass: true };
+      }
+    }
     const matched = includes.some((kw) => keywordMatchesText(lowerText, kw, wholeWord));
     if (!matched) {
       return { pass: false, reason: "whitelist" };
@@ -643,12 +704,18 @@ class TelegramManager {
     // Lọc sớm theo Whitelist/Blacklist độc lập cho từng luồng trước khi tải media
     const eligibleRules = [];
     const srcAccLabel = this._getLabel(sourceAccountId);
+    const mediaOnlyKind = classifyMediaOnly(messages, rawText);
     for (const rule of matchedRules) {
       const check = matchesKeywordFilter(
         rawText,
         rule.includeKeywords,
         rule.excludeKeywords,
-        Boolean(rule.wholeWordFilter)
+        Boolean(rule.wholeWordFilter),
+        {
+          ...mediaOnlyKind,
+          allowPhotoOnly: Boolean(rule.allowPhotoOnly),
+          allowVideoOnly: Boolean(rule.allowVideoOnly),
+        }
       );
       if (!check.pass) {
         const why =
@@ -860,5 +927,6 @@ class TelegramManager {
 module.exports = {
   TelegramManager,
   parseKeywordList,
+  classifyMediaOnly,
   matchesKeywordFilter,
 };

@@ -800,6 +800,16 @@ function renderRules() {
             <input type="checkbox" \${r.wholeWordFilter ? "checked" : ""} onchange="updateRule(\${i}, 'wholeWordFilter', this.checked)" />
             Khớp chính xác nguyên từ (bật: cấm "ăn" không chặn "ănnnn" / "chăn"; tắt: chặn mọi từ có chứa chuỗi con)
           </label>
+          <div class="row" style="margin-top:6px; gap:16px;">
+            <label class="check-line" style="margin:0;">
+              <input type="checkbox" \${r.allowPhotoOnly ? "checked" : ""} onchange="updateRule(\${i}, 'allowPhotoOnly', this.checked)" />
+              Vẫn gửi tin <b>chỉ có hình ảnh</b> (không chữ) khi bật lọc bắt buộc
+            </label>
+            <label class="check-line" style="margin:0;">
+              <input type="checkbox" \${r.allowVideoOnly ? "checked" : ""} onchange="updateRule(\${i}, 'allowVideoOnly', this.checked)" />
+              Vẫn gửi tin <b>chỉ có video</b> (không chữ) khi bật lọc bắt buộc
+            </label>
+          </div>
         </div>
 
         <label>Thay thế chữ trước khi gửi (tùy chọn — mỗi dòng 1 cặp: từ cũ => từ mới)</label>
@@ -826,6 +836,9 @@ function addRule() {
     zaloDelayMs: 1200,
     includeKeywords: "",
     excludeKeywords: "",
+    wholeWordFilter: false,
+    allowPhotoOnly: false,
+    allowVideoOnly: false,
     replacements: "",
   });
   renderRules();
