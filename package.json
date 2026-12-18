@@ -1,0 +1,20 @@
+{
+  "name": "tg-zalo-relay",
+  "version": "2.3.0",
+  "description": "Multi-Account Telegram to Telegram & Zalo Relay Tool with Dedupe, Keyword Filters, Collapsible Rules UI, Windows EXE, Termux, and Android APK project",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "build:exe": "node build.mjs",
+    "test": "node -e \"const test = require('node:test'); const assert = require('node:assert/strict'); const fs = require('fs'); const os = require('os'); const path = require('path'); const { spawn } = require('child_process'); const { imageMetadataGetter } = require('./src/imageMeta'); const { loadConfig } = require('./src/storage'); const { DedupeStore, buildMsgKey, buildContentKey } = require('./src/dedupe'); const { matchesKeywordFilter } = require('./src/telegramManager'); test('exe and Termux bundle exist', () => { assert.ok(fs.statSync('./dist/tg-zalo-relay.exe').size > 1024 * 1024); assert.ok(fs.statSync('./dist/tg-zalo-relay-termux/bundle.cjs').size > 1024 * 100); assert.ok(fs.existsSync('./dist/tg-zalo-relay-termux/start-termux.sh')); }); test('loadConfig returns v2 multi-account structure', () => { const cfg = loadConfig(); assert.equal(cfg.version, 2); assert.ok(Array.isArray(cfg.tgAccounts)); assert.ok(Array.isArray(cfg.zaloAccounts)); assert.ok(Array.isArray(cfg.rules)); }); test('matchesKeywordFilter handles substring and whole-word modes', () => { assert.equal(matchesKeywordFilter('Hôm nay đi ăn tối', 'Ăn, Uống, Ngủ', '', false).pass, true); assert.equal(matchesKeywordFilter('Đi làm việc thôi', 'Ăn, Uống, Ngủ', '', false).pass, false); assert.equal(matchesKeywordFilter('Hôm nay ănnnn ngon', '', 'ăn', false).pass, false); assert.equal(matchesKeywordFilter('Hôm nay ănnnn ngon', '', 'ăn', true).pass, true); assert.equal(matchesKeywordFilter('Hôm nay ăn ngon', '', 'ăn', true).pass, false); assert.equal(matchesKeywordFilter('Hôm nay đi ăn quảng cáo', 'Ăn, Uống', 'quảng cáo', true).pass, false); }); test('DedupeStore prevents duplicate sends and persists across reload', () => { const f = path.join(os.tmpdir(), 'dedupe_test_' + Date.now() + '.json'); try { const d1 = new DedupeStore(f); const k = buildMsgKey('zalo', '999', '12345', '77'); assert.equal(d1.tryAcquire(k), true); assert.equal(d1.tryAcquire(k), false); d1.release(k); assert.equal(d1.tryAcquire(k), true); d1.commit(k); d1.flush(); const d2 = new DedupeStore(f); assert.equal(d2.tryAcquire(k), false); const ck = buildContentKey('tg', '-1001', 'hello', 1024); assert.equal(d2.tryAcquire(ck, 60000), true); d2.commit(ck); assert.equal(d2.tryAcquire(ck, 60000), false); } finally { fs.rmSync(f, { force: true }); } }); test('imageMetadataGetter handles missing file gracefully', async () => { assert.equal(await imageMetadataGetter('./nonexistent.png'), null); }); test('standalone exe serves collapse controls and wholeWordFilter UI', async () => { const child = spawn('./dist/tg-zalo-relay.exe', [], { env: { ...process.env, NO_OPEN: '1', PORT: '3463' }, stdio: 'ignore' }); try { await new Promise(r => setTimeout(r, 2000)); const h = await fetch('http://127.0.0.1:3463/api/health').then(r => r.json()); assert.equal(h.ok, true); const ui = await fetch('http://127.0.0.1:3463/'); assert.equal(ui.status, 200); const html = await ui.text(); assert.ok(html.includes('collapseAllRules')); assert.ok(html.includes('wholeWordFilter')); } finally { child.kill('SIGKILL'); } });\""
+  },
+  "dependencies": {
+    "express": "^5.2.1",
+    "telegram": "^2.26.22",
+    "ws": "^8.20.0",
+    "zca-js": "^2.1.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

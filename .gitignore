@@ -1,0 +1,23 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+*.exe
+*.zip
+
+# Runtime sessions, credentials & local state (KHÔNG BAO GIỜ PUSH LÊN GIT)
+data/
+**/data/
+config.json
+zalo_creds.json
+dedupe.json
+*.session
+.env
+
+# Android build outputs & downloaded native binaries
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/app/.cxx/
+android-app/app/libnode/
+android-app/app/src/main/assets/
+android-app/local.properties
