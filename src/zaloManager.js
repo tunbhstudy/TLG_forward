@@ -6,6 +6,20 @@ const fs = require("fs");
 const { Zalo, ThreadType } = require("zca-js");
 const { imageMetadataGetter } = require("./imageMeta");
 
+const ZALO_SEND_TIMEOUT_MS = 25000;
+const ZALO_TEXT_FALLBACK_TIMEOUT_MS = 15000;
+
+/**
+ * Giới hạn thời gian chờ cho một Promise bất đồng bộ và dọn sạch timer khi hoàn tất.
+ */
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeoutPromise = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
 /**
  * Điều phối nhiều phiên Zalo độc lập với hàng đợi gửi tin nhắn riêng biệt theo từng accountId.
  */
@@ -302,7 +316,7 @@ class ZaloManager {
     return groups;
   }
 
-  // Đẩy tin nhắn và tệp vào hàng đợi riêng của đúng tài khoản Zalo được chỉ định
+  // Đẩy tin nhắn và tệp vào hàng đợi riêng của từng nick Zalo, có timeout 25s chống treo hàng đợi
   enqueueSend(accountId, groupId, text, files, delayMs = 1200) {
     const rt = this._getRuntime(accountId);
     const task = rt.sendQueue.then(async () => {
@@ -314,7 +328,29 @@ class ZaloManager {
       }
       if (!payload.msg.trim() && validFiles.length === 0) return;
 
-      await rt.api.sendMessage(payload, String(groupId), ThreadType.Group);
+      // Bọc sendMessage bằng timeout 25s; nếu upload tệp lỗi/treo nhưng có chữ thì fallback gửi chữ
+      try {
+        await withTimeout(
+          rt.api.sendMessage(payload, String(groupId), ThreadType.Group),
+          ZALO_SEND_TIMEOUT_MS,
+          `Zalo sendMessage quá thời gian (${ZALO_SEND_TIMEOUT_MS / 1000}s)`
+        );
+      } catch (err) {
+        if (validFiles.length > 0 && payload.msg.trim()) {
+          this.emitLog(
+            "warn",
+            `[Zalo:${accountId}] Gửi kèm tệp tới ${groupId} lỗi (${err.message || err}) → thử gửi lại phần chữ`
+          );
+          await withTimeout(
+            rt.api.sendMessage({ msg: payload.msg }, String(groupId), ThreadType.Group),
+            ZALO_TEXT_FALLBACK_TIMEOUT_MS,
+            `Zalo gửi chữ dự phòng quá thời gian (${ZALO_TEXT_FALLBACK_TIMEOUT_MS / 1000}s)`
+          );
+        } else {
+          throw err;
+        }
+      }
+
       const wait = Math.max(300, Number(delayMs) || 1200);
       await new Promise((r) => setTimeout(r, wait));
     });
