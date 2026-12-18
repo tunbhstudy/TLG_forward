@@ -406,9 +406,53 @@ bootstrap().catch((err) => {
   process.exit(1);
 });
 
-process.on("SIGINT", async () => {
+let shuttingDown = false;
+
+/**
+ * Dừng ứng dụng gọn gàng khi nhận Ctrl+C (SIGINT) hoặc SIGTERM:
+ * đóng hết WebSocket + HTTP keep-alive, ngắt Telegram trong tối đa 1.5s và thoát tiến trình.
+ */
+async function gracefulShutdown() {
+  if (shuttingDown) {
+    process.exit(0);
+    return;
+  }
+  shuttingDown = true;
   console.log("\nĐang dừng ứng dụng...");
-  dedupeStore.flush();
-  await tgManager.disconnectAll();
-  server.close(() => process.exit(0));
+
+  // Đảm bảo luôn thoát sạch ngay cả khi GramJS _updateLoop treo socket
+  const forceExit = setTimeout(() => process.exit(0), 1800);
+  forceExit.unref();
+
+  try {
+    dedupeStore.flush();
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {}
+    }
+    try {
+      wss.close();
+      if (typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
+      server.close();
+    } catch {}
+    await Promise.race([
+      tgManager.disconnectAll().catch(() => {}),
+      new Promise((r) => setTimeout(r, 1200)),
+    ]);
+  } finally {
+    process.exit(0);
+  }
+}
+
+process.on("unhandledRejection", (reason) => {
+  if (shuttingDown && String(reason?.message || reason).includes("TIMEOUT")) {
+    return;
+  }
+  console.error("[UnhandledRejection]", reason);
 });
+
+process.on("SIGINT", gracefulShutdown);
+process.on("SIGTERM", gracefulShutdown);
