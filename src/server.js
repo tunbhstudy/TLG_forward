@@ -65,9 +65,9 @@ const LOGIN_HTML = `<!DOCTYPE html>
 </style></head>
 <body><div class="box">
   <h2>TG → TG &amp; Zalo Relay</h2>
-  <p class="sub">Đăng nhập tài khoản thành viên hoặc superadmin để sử dụng</p>
+  <p class="sub">Đăng nhập tài khoản thành viên để tiếp tục</p>
   <label for="un">Tên đăng nhập</label>
-  <input id="un" type="text" autocomplete="username" placeholder="superadmin hoặc username" value="superadmin" />
+  <input id="un" type="text" autocomplete="username" placeholder="Nhập tên đăng nhập" />
   <label for="pw">Mật khẩu</label>
   <input id="pw" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu" onkeydown="if(event.key==='Enter')login()"/>
   <button onclick="login()">Đăng nhập</button>
@@ -234,7 +234,7 @@ app.post("/api/auth/login", (req, res) => {
     });
   }
 
-  const username = String(req.body?.username || "superadmin").trim();
+  const username = String(req.body?.username || "").trim();
   const password = String(req.body?.password || "");
   const user = authManager.authenticate(username, password);
   if (!user) {
