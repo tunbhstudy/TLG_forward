@@ -48,6 +48,34 @@ function extractChatId(msg, eventChatId) {
 }
 
 /**
+ * Trích xuất ID tin nhắn gốc được trả lời (phân biệt rõ tin Reply thật với tin thường trong Forum Topic).
+ */
+function extractReplyToMsgId(msg) {
+  const r = msg && msg.replyTo;
+  if (!r || !r.replyToMsgId) return 0;
+  // Trong Forum Topic, tin thường không reply vẫn có forumTopic=true và replyToTopId rỗng
+  if (r.forumTopic) {
+    if (!r.replyToTopId) return 0;
+    if (Number(r.replyToMsgId) === Number(r.replyToTopId)) return 0;
+  }
+  return Number(r.replyToMsgId) || 0;
+}
+
+/**
+ * Ghép đoạn trích dẫn tin gốc vào đầu nội dung tin reply (dùng cho Zalo hoặc fallback Telegram).
+ */
+function formatReplyQuote(snippet, bodyText) {
+  const cleanSnippet = String(snippet || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleanSnippet) return bodyText || "";
+  const clipped =
+    cleanSnippet.length > 120 ? `${cleanSnippet.slice(0, 120)}...` : cleanSnippet;
+  const header = `↩️ Trả lời: "${clipped}"`;
+  return bodyText && bodyText.trim() ? `${header}\n---\n${bodyText}` : header;
+}
+
+/**
  * Tách chuỗi từ khóa cách nhau bởi dấu phẩy thành mảng chữ thường đã cắt khoảng trắng.
  */
 function parseKeywordList(raw) {
@@ -235,6 +263,7 @@ class TelegramManager {
     this._pollTimer = null;
     this._polling = false;
     this._lastSeenMsgId = new Map();
+    this._replyMap = new Map();
     this._startPoller();
   }
 
@@ -811,6 +840,12 @@ class TelegramManager {
 
       const srcLabel = this._getLabel(sourceAccountId);
       const msgUniqueId = first.groupedId ? `g_${first.groupedId}` : String(first.id);
+      const replyToSourceId = extractReplyToMsgId(first);
+      const needReplySnippet =
+        replyToSourceId > 0 && eligibleRules.some((r) => r.preserveReply !== false);
+      const replySnippet = needReplySnippet
+        ? await this._fetchReplySnippet(sourceRt.client, first.peerId || chatId, replyToSourceId)
+        : "";
       const totalMediaBytes = downloadedFiles.reduce((sum, f) => {
         try {
           return sum + fs.statSync(f).size;
@@ -866,13 +901,25 @@ class TelegramManager {
 
           try {
             const target = this._parseTgTarget(dest.chatId);
-            const sendEntities = hasReplacements ? undefined : entities;
-            await this._sendTgWithRetry(sendRt.client, target, {
+            const keepReply = rule.preserveReply !== false && replyToSourceId > 0;
+            const mappedReplyId = keepReply
+              ? this._replyMap.get(`${dedupeDestId}:${normIncoming}:${replyToSourceId}`) || 0
+              : 0;
+            const tgText =
+              keepReply && !mappedReplyId && replySnippet
+                ? formatReplyQuote(replySnippet, finalText)
+                : finalText;
+            const sendEntities =
+              hasReplacements || tgText !== finalText ? undefined : entities;
+            const effectiveReplyTo = mappedReplyId || validTopicId;
+
+            const sentMsg = await this._sendTgWithRetry(sendRt.client, target, {
               files: filesForRule,
-              text: finalText,
+              text: tgText,
               entities: sendEntities,
-              topicId: validTopicId,
+              replyToId: effectiveReplyTo,
             });
+            this._rememberSentMapping(dedupeDestId, normIncoming, messages, sentMsg);
             this.dedupeStore.commit(msgKey);
             if (contentKey) this.dedupeStore.commit(contentKey);
             this.emitLog(
@@ -909,10 +956,15 @@ class TelegramManager {
           }
 
           try {
+            const keepReply = rule.preserveReply !== false && replyToSourceId > 0;
+            const zaloText =
+              keepReply && replySnippet
+                ? formatReplyQuote(replySnippet, finalText)
+                : finalText;
             await this.zaloManager.enqueueSend(
               dest.accountId,
               dest.groupId,
-              finalText,
+              zaloText,
               filesForRule,
               rule.zaloDelayMs
             );
@@ -940,36 +992,64 @@ class TelegramManager {
     }
   }
 
-  // Gửi tin nhắn/tệp tới đích Telegram (hỗ trợ Forum Topic qua replyTo) và tự làm mới entity cache 1 lần
-  async _sendTgWithRetry(client, target, { files, text, entities, topicId = 0 }) {
-    /** Thực hiện gọi API sendFile hoặc sendMessage tới đích Telegram. */
+  // Lấy trích dẫn ngắn nội dung tin gốc tại nhóm nguồn để hiển thị ngữ cảnh reply
+  async _fetchReplySnippet(client, peer, replyToMsgId) {
+    try {
+      const res = await client.getMessages(peer, { ids: [replyToMsgId] });
+      const orig = res && res[0];
+      if (!orig) return "";
+      const txt = String(orig.message || "").trim();
+      if (txt) return txt;
+      if (orig.media) return "[Hình ảnh / Media]";
+      return "";
+    } catch {
+      return "";
+    }
+  }
+
+  // Lưu ánh xạ sourceMsgId → destMsgId (giữ tối đa 5.000 mục) để giữ khung Reply gốc trên Telegram
+  _rememberSentMapping(dedupeDestId, normSourceChatId, sourceMessages, sentResult) {
+    const firstSent = Array.isArray(sentResult) ? sentResult[0] : sentResult;
+    const destMsgId = firstSent && Number(firstSent.id);
+    if (!destMsgId) return;
+    for (const m of sourceMessages || []) {
+      if (!m || !m.id) continue;
+      this._replyMap.set(`${dedupeDestId}:${normSourceChatId}:${m.id}`, destMsgId);
+    }
+    while (this._replyMap.size > 5000) {
+      const oldest = this._replyMap.keys().next().value;
+      this._replyMap.delete(oldest);
+    }
+  }
+
+  // Gửi tin nhắn/tệp tới đích Telegram (hỗ trợ Reply gốc hoặc Forum Topic qua replyTo) và tự làm mới entity cache 1 lần
+  async _sendTgWithRetry(client, target, { files, text, entities, replyToId = 0 }) {
+    /** Thực hiện gọi API sendFile hoặc sendMessage tới đích Telegram và trả về tin đã gửi. */
     const doSend = async () => {
-      const replyOpts = topicId > 0 ? { replyTo: topicId } : {};
+      const replyOpts = replyToId > 0 ? { replyTo: replyToId } : {};
       if (files.length > 0) {
-        await client.sendFile(target, {
+        return client.sendFile(target, {
           file: files.length === 1 ? files[0] : files,
           caption: text,
           formattingEntities: entities,
           ...replyOpts,
         });
-      } else {
-        await client.sendMessage(target, {
-          message: text,
-          formattingEntities: entities,
-          ...replyOpts,
-        });
       }
+      return client.sendMessage(target, {
+        message: text,
+        formattingEntities: entities,
+        ...replyOpts,
+      });
     };
     try {
-      await doSend();
+      return await doSend();
     } catch (err) {
       const msg = String(err?.message || err);
       if (msg.includes("Could not find the input entity") || msg.includes("PEER_ID_INVALID")) {
         await client.getDialogs({ limit: 200 }).catch(() => {});
-        await doSend();
-      } else {
-        throw err;
+        return await doSend();
       }
+      throw err;
     }
   }
 
@@ -984,4 +1064,6 @@ module.exports = {
   parseKeywordList,
   classifyMediaOnly,
   matchesKeywordFilter,
+  extractReplyToMsgId,
+  formatReplyQuote,
 };

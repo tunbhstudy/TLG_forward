@@ -813,6 +813,10 @@ function renderRules() {
             Tải &amp; gửi kèm Hình ảnh / Video / Album
           </label>
           <label class="check-line" style="margin:0;">
+            <input type="checkbox" \${r.preserveReply !== false ? "checked" : ""} onchange="updateRule(\${i}, 'preserveReply', this.checked)" />
+            Giữ ngữ cảnh Reply (khung trả lời TG + trích dẫn Zalo)
+          </label>
+          <label class="check-line" style="margin:0;">
             <input type="checkbox" \${r.dedupeContent ? "checked" : ""} onchange="updateRule(\${i}, 'dedupeContent', this.checked)" />
             Chống trùng nội dung chéo nhóm (15 phút)
           </label>
@@ -868,6 +872,7 @@ function addRule() {
     tgDestinations: firstTg ? [{ accountId: firstTg, chatId: "" }] : [],
     zaloDestinations: firstZalo ? [{ accountId: firstZalo, groupId: "" }] : [],
     includeMedia: true,
+    preserveReply: true,
     zaloDelayMs: 1200,
     includeKeywords: "",
     excludeKeywords: "",
