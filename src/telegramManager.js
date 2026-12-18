@@ -72,7 +72,8 @@ function keywordMatchesText(lowerText, keyword, wholeWord = false) {
   if (!wholeWord) {
     return lowerText.includes(keyword);
   }
-  const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegex(keyword)}(?![\\p{L}\\p{N}_])`, "iu");
+  // Chỉ chặn chữ cái liền kề (\p{L}) để 150PIP / TP1 / SL1 vẫn khớp, còn ănnnn / http vẫn bị loại
+  const re = new RegExp(`(?<![\\p{L}])${escapeRegex(keyword)}(?![\\p{L}])`, "iu");
   return re.test(lowerText);
 }
 
