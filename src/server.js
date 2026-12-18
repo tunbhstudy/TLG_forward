@@ -1,13 +1,14 @@
 /**
  * Máy chủ HTTP + WebSocket phục vụ giao diện Web UI đa tài khoản:
- * hỗ trợ chế độ Local (.exe/Termux/APK) và chế độ Cloud 24/7 (Neon Postgres + khóa mật khẩu UI_PASSWORD).
+ * hỗ trợ chế độ Local (.exe/Termux/APK) và chế độ Cloud 24/7 (Neon Postgres + đăng nhập bắt buộc
+ * tài khoản superadmin/thành viên bằng scrypt, cookie HMAC HttpOnly và rate-limit theo Tail-IP).
  */
 const http = require("http");
-const crypto = require("crypto");
 const { exec } = require("child_process");
 const express = require("express");
 const { WebSocketServer } = require("ws");
 const { CloudDb } = require("./cloudDb");
+const { AuthManager, hashPassword, extractClientIp } = require("./auth");
 const {
   attachCloudDb,
   loadConfig,
@@ -26,77 +27,94 @@ const APP_SECRET = process.env.APP_SECRET || "";
 const UI_PASSWORD = process.env.UI_PASSWORD || "";
 const HOST = process.env.HOST || (DATABASE_URL || UI_PASSWORD ? "0.0.0.0" : "127.0.0.1");
 
+// Fail-Fast theo SEN-STD-SEC-001: chế độ Cloud bắt buộc phải có UI_PASSWORD và APP_SECRET
+if (DATABASE_URL && (!UI_PASSWORD || !APP_SECRET)) {
+  console.error(
+    "[FATAL] Chế độ Cloud (DATABASE_URL) bắt buộc phải cấu hình đủ UI_PASSWORD và APP_SECRET."
+  );
+  process.exit(1);
+}
+
 const cloudDb = new CloudDb(DATABASE_URL, APP_SECRET);
 attachCloudDb(cloudDb);
 
 let appConfig = loadConfig();
 const logHistory = [];
 const MAX_LOGS = 300;
-const AUTH_COOKIE = "tg_relay_auth";
-const authSignKey = crypto
-  .createHash("sha256")
-  .update(APP_SECRET || UI_PASSWORD || "local-fallback-key")
-  .digest();
+
+const authManager = new AuthManager({
+  uiPassword: UI_PASSWORD,
+  appSecret: APP_SECRET,
+  getUsers: () => appConfig.users || [],
+});
 
 const LOGIN_HTML = `<!DOCTYPE html>
 <html lang="vi"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/>
 <title>Đăng nhập - TG Zalo Relay</title>
-<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;}
-.box{width:340px;background:#161b22;border:1px solid #30363d;border-radius:10px;padding:24px;}
-h2{margin:0 0 12px;font-size:18px;}input{width:100%;box-sizing:border-box;padding:10px;border-radius:7px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;margin-bottom:12px;}
-button{width:100%;padding:10px;border-radius:7px;border:none;background:#2f81f7;color:#fff;font-weight:600;cursor:pointer;}
-.err{color:#f85149;font-size:13px;margin-top:8px;min-height:18px;}</style></head>
-<body><div class="box"><h2>TG → TG &amp; Zalo Relay</h2>
-<input id="pw" type="password" placeholder="Nhập mật khẩu quản trị (UI_PASSWORD)" onkeydown="if(event.key==='Enter')login()"/>
-<button onclick="login()">Đăng nhập</button><div id="err" class="err"></div></div>
-<script>async function login(){const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});
-if(r.ok){location.reload();}else{document.getElementById('err').textContent='Sai mật khẩu';}}</script></body></html>`;
-
-/**
- * Tạo token cookie đăng nhập đã ký HMAC-SHA256 từ UI_PASSWORD.
- */
-function buildAuthToken() {
-  return crypto.createHmac("sha256", authSignKey).update(`ok:${UI_PASSWORD}`).digest("hex");
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
+  .box{width:360px;background:#161b22;border:1px solid #30363d;border-radius:12px;padding:26px;box-shadow:0 8px 28px rgba(0,0,0,0.45);}
+  h2{margin:0 0 6px;font-size:18px;}
+  .sub{margin:0 0 18px;font-size:12.5px;color:#8b949e;}
+  label{display:block;font-size:12px;color:#8b949e;margin-bottom:5px;}
+  input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:7px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;margin-bottom:13px;font-size:13.5px;}
+  input:focus{outline:none;border-color:#2f81f7;}
+  button{width:100%;padding:10px;border-radius:7px;border:none;background:#2f81f7;color:#fff;font-weight:600;font-size:14px;cursor:pointer;}
+  button:hover{background:#388bfd;}
+  .err{color:#f85149;font-size:13px;margin-top:10px;min-height:18px;}
+</style></head>
+<body><div class="box">
+  <h2>TG → TG &amp; Zalo Relay</h2>
+  <p class="sub">Đăng nhập tài khoản thành viên hoặc superadmin để sử dụng</p>
+  <label for="un">Tên đăng nhập</label>
+  <input id="un" type="text" autocomplete="username" placeholder="superadmin hoặc username" value="superadmin" />
+  <label for="pw">Mật khẩu</label>
+  <input id="pw" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu" onkeydown="if(event.key==='Enter')login()"/>
+  <button onclick="login()">Đăng nhập</button>
+  <div id="err" class="err"></div>
+</div>
+<script>
+/** Gửi thông tin đăng nhập tới /api/auth/login và tải lại trang khi thành công. */
+async function login(){
+  const errEl = document.getElementById('err');
+  errEl.textContent = '';
+  const username = document.getElementById('un').value.trim();
+  const password = document.getElementById('pw').value;
+  const r = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password })
+  });
+  const data = await r.json().catch(() => ({}));
+  if (r.ok && data.ok) { location.reload(); }
+  else { errEl.textContent = data.error || 'Sai tên đăng nhập hoặc mật khẩu'; }
 }
-
-/**
- * So sánh chuỗi an toàn theo thời gian hằng để chống timing attack.
- */
-function safeEqual(a, b) {
-  const ba = Buffer.from(String(a || ""));
-  const bb = Buffer.from(String(b || ""));
-  if (ba.length !== bb.length) return false;
-  return crypto.timingSafeEqual(ba, bb);
-}
-
-/**
- * Kiểm tra request HTTP/WebSocket đã có cookie xác thực hợp lệ hay chưa (luôn pass nếu không đặt UI_PASSWORD).
- */
-function isAuthenticated(req) {
-  if (!UI_PASSWORD) return true;
-  const cookieHeader = String(req.headers.cookie || "");
-  const match = cookieHeader
-    .split(";")
-    .map((c) => c.trim())
-    .find((c) => c.startsWith(`${AUTH_COOKIE}=`));
-  if (!match) return false;
-  const token = match.slice(AUTH_COOKIE.length + 1);
-  return safeEqual(token, buildAuthToken());
-}
+</script></body></html>`;
 
 const app = express();
+app.disable("x-powered-by");
 app.use(express.json({ limit: "4mb" }));
+
+// Thiết lập các security headers cơ bản cho toàn bộ HTTP response
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
 
 server.on("upgrade", (req, socket, head) => {
-  if (!isAuthenticated(req)) {
+  const session = authManager.getSessionFromRequest(req);
+  if (!session) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     socket.destroy();
     return;
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
+    ws.authUser = session;
     wss.emit("connection", ws, req);
   });
 });
@@ -133,14 +151,16 @@ let tgManager;
 const dedupeStore = new DedupeStore(DEDUPE_PATH, cloudDb);
 
 /**
- * Tạo snapshot trạng thái an toàn (ẩn session/cookie thô) gửi cho giao diện Web UI.
+ * Tạo snapshot trạng thái an toàn (ẩn session/cookie/passwordHash) gửi cho giao diện Web UI.
  */
-function buildStatusPayload() {
+function buildStatusPayload(user = null) {
   return {
     telegram: tgManager.getStates(),
     zalo: { accounts: zaloManager.getStates() },
     dedupeCount: dedupeStore.size(),
     storageMode: cloudDb.enabled ? "Neon Postgres (Cloud)" : "Local Disk",
+    authEnabled: authManager.enabled,
+    currentUser: user || undefined,
     config: {
       relayRunning: appConfig.relayRunning,
       rules: appConfig.rules || [],
@@ -184,55 +204,164 @@ wss.on("connection", (ws) => {
     JSON.stringify({
       type: "init",
       data: {
-        ...buildStatusPayload(),
+        ...buildStatusPayload(ws.authUser || null),
         logs: logHistory,
       },
     })
   );
 });
 
-// Public healthcheck & login endpoint
+// Public healthcheck & login/logout endpoints
 app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
     port: PORT,
     storageMode: cloudDb.enabled ? "neon" : "local",
-    authEnabled: Boolean(UI_PASSWORD),
+    authEnabled: authManager.enabled,
   });
 });
 
 app.post("/api/auth/login", (req, res) => {
-  if (!UI_PASSWORD) return res.json({ ok: true });
-  const inputPw = String(req.body?.password || "");
-  if (!safeEqual(inputPw, UI_PASSWORD)) {
-    return res.status(401).json({ ok: false, error: "Sai mật khẩu" });
+  if (!authManager.enabled) {
+    return res.json({ ok: true, user: { username: "local", role: "superadmin" } });
   }
-  const token = buildAuthToken();
-  res.setHeader(
-    "Set-Cookie",
-    `${AUTH_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
-  );
-  return res.json({ ok: true });
+  const ip = extractClientIp(req);
+  const limit = authManager.checkRateLimit(ip);
+  if (limit.blocked) {
+    return res.status(429).json({
+      ok: false,
+      error: `Đăng nhập sai quá nhiều lần. Thử lại sau ${limit.retryAfterSec} giây.`,
+    });
+  }
+
+  const username = String(req.body?.username || "superadmin").trim();
+  const password = String(req.body?.password || "");
+  const user = authManager.authenticate(username, password);
+  if (!user) {
+    authManager.recordFailure(ip);
+    return res.status(401).json({ ok: false, error: "Sai tên đăng nhập hoặc mật khẩu" });
+  }
+
+  authManager.clearFailures(ip);
+  const token = authManager.signSession(user);
+  res.setHeader("Set-Cookie", authManager.buildSetCookieHeader(token, req));
+  return res.json({ ok: true, user });
+});
+
+app.post("/api/auth/logout", (_req, res) => {
+  res.setHeader("Set-Cookie", authManager.buildClearCookieHeader());
+  res.json({ ok: true });
 });
 
 app.get("/", (req, res) => {
   res.setHeader("Content-Type", "text/html; charset=utf-8");
-  if (!isAuthenticated(req)) {
+  const session = authManager.getSessionFromRequest(req);
+  if (!session) {
     return res.send(LOGIN_HTML);
   }
   return res.send(UI_HTML);
 });
 
-// Middleware bảo vệ toàn bộ API quản trị khi có UI_PASSWORD
+// Middleware bắt buộc đăng nhập cho toàn bộ API quản trị
 app.use("/api", (req, res, next) => {
-  if (!isAuthenticated(req)) {
+  const session = authManager.getSessionFromRequest(req);
+  if (!session) {
     return res.status(401).json({ ok: false, error: "Unauthorized" });
   }
+  req.authUser = session;
   return next();
 });
 
-app.get("/api/state", (_req, res) => {
-  res.json(buildStatusPayload());
+/**
+ * Middleware chỉ cho phép tài khoản superadmin thực hiện thao tác quản lý thành viên.
+ */
+function requireSuperadmin(req, res, next) {
+  if (!req.authUser || req.authUser.role !== "superadmin") {
+    return res.status(403).json({ ok: false, error: "Chỉ superadmin mới có quyền này" });
+  }
+  return next();
+}
+
+app.get("/api/auth/me", (req, res) => {
+  res.json({ ok: true, user: req.authUser, authEnabled: authManager.enabled });
+});
+
+// --- Member Management APIs (Superadmin only) ---
+app.get("/api/users", requireSuperadmin, (_req, res) => {
+  const list = (appConfig.users || []).map((u) => ({
+    username: u.username,
+    displayName: u.displayName || u.username,
+    disabled: Boolean(u.disabled),
+    createdAt: u.createdAt || "",
+  }));
+  res.json({ ok: true, users: list });
+});
+
+app.post("/api/users", requireSuperadmin, (req, res) => {
+  try {
+    const username = String(req.body?.username || "").trim().toLowerCase();
+    const displayName = String(req.body?.displayName || "").trim() || username;
+    const password = String(req.body?.password || "");
+    if (!/^[a-z0-9_.-]{3,32}$/.test(username)) {
+      throw new Error("Tên đăng nhập chỉ gồm chữ thường, số, _, ., - (3-32 ký tự)");
+    }
+    if (username === "superadmin") {
+      throw new Error("Không thể tạo trùng tài khoản superadmin");
+    }
+    if (!Array.isArray(appConfig.users)) appConfig.users = [];
+    if (appConfig.users.some((u) => u.username === username)) {
+      throw new Error(`Tài khoản "${username}" đã tồn tại`);
+    }
+    const passwordHash = hashPassword(password);
+    appConfig.users.push({
+      username,
+      displayName,
+      passwordHash,
+      disabled: false,
+      createdAt: new Date().toISOString(),
+    });
+    saveConfig(appConfig);
+    emitLog("info", `[Auth] Superadmin đã tạo thành viên: ${username}`);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message || String(err) });
+  }
+});
+
+app.patch("/api/users/:username", requireSuperadmin, (req, res) => {
+  try {
+    const target = String(req.params.username || "").trim().toLowerCase();
+    const user = (appConfig.users || []).find((u) => u.username === target);
+    if (!user) {
+      return res.status(404).json({ ok: false, error: "Không tìm thấy thành viên" });
+    }
+    if (typeof req.body?.disabled === "boolean") {
+      user.disabled = req.body.disabled;
+    }
+    if (req.body?.displayName !== undefined) {
+      user.displayName = String(req.body.displayName).trim() || user.username;
+    }
+    if (req.body?.password) {
+      user.passwordHash = hashPassword(req.body.password);
+    }
+    saveConfig(appConfig);
+    emitLog("info", `[Auth] Superadmin đã cập nhật thành viên: ${target}`);
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(400).json({ ok: false, error: err.message || String(err) });
+  }
+});
+
+app.delete("/api/users/:username", requireSuperadmin, (req, res) => {
+  const target = String(req.params.username || "").trim().toLowerCase();
+  appConfig.users = (appConfig.users || []).filter((u) => u.username !== target);
+  saveConfig(appConfig);
+  emitLog("info", `[Auth] Superadmin đã xóa thành viên: ${target}`);
+  res.json({ ok: true });
+});
+
+app.get("/api/state", (req, res) => {
+  res.json(buildStatusPayload(req.authUser));
 });
 
 // --- Telegram Multi-Account APIs ---
@@ -404,7 +533,7 @@ async function bootstrap() {
     console.log("  TG → TG & ZALO RELAY (MULTI-ACCOUNT)");
     console.log(`  UI:      ${url}`);
     console.log(`  Storage: ${cloudDb.enabled ? "Neon Postgres (Cloud)" : DATA_DIR}`);
-    console.log(`  Auth:    ${UI_PASSWORD ? "UI_PASSWORD ON" : "OFF (local)"}`);
+    console.log(`  Auth:    ${authManager.enabled ? "LOGIN REQUIRED (superadmin + members)" : "OFF (local)"}`);
     console.log("========================================");
     openBrowser(url);
     await Promise.allSettled([tgManager.autoConnectAll(), zaloManager.autoLoginAll()]);

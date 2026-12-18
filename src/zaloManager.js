@@ -30,6 +30,7 @@ class ZaloManager {
     this.emitLog = emitLog;
     this.emitStatus = emitStatus;
     this.runtimes = new Map();
+    this.sentMessages = new Map();
   }
 
   // Lấy hoặc khởi tạo trạng thái runtime cho một tài khoản Zalo theo accountId
@@ -44,6 +45,32 @@ class ZaloManager {
       });
     }
     return this.runtimes.get(accountId);
+  }
+
+  // Kích hoạt selfListen trên listener Zalo để thu thập TMessage đầy đủ phục vụ khung Quote thật
+  _attachSelfMessageListener(accountId, api) {
+    try {
+      if (!api || !api.listener || typeof api.listener.on !== "function") return;
+      api.listener.on("message", (msg) => {
+        try {
+          if (!msg || !msg.isSelf || !msg.data || !msg.data.msgId) return;
+          const key = `${accountId}:${String(msg.data.msgId)}`;
+          this.sentMessages.set(key, msg.data);
+          while (this.sentMessages.size > 3000) {
+            const oldest = this.sentMessages.keys().next().value;
+            this.sentMessages.delete(oldest);
+          }
+        } catch {}
+      });
+      api.listener.on("error", () => {});
+      api.listener.start();
+    } catch {}
+  }
+
+  // Tra cứu object TMessage gốc của tin nhắn đã gửi để tạo khung Quote thật trên Zalo
+  getQuoteByMsgId(accountId, zaloMsgId) {
+    if (!accountId || !zaloMsgId) return null;
+    return this.sentMessages.get(`${accountId}:${String(zaloMsgId)}`) || null;
   }
 
   // Trả về danh sách trạng thái tất cả tài khoản Zalo để hiển thị trên UI
@@ -120,7 +147,7 @@ class ZaloManager {
 
     try {
       const zalo = new Zalo({
-        selfListen: false,
+        selfListen: true,
         checkUpdate: false,
         logging: false,
         imageMetadataGetter,
@@ -131,6 +158,7 @@ class ZaloManager {
         userAgent: creds.userAgent,
       });
       rt.api = api;
+      this._attachSelfMessageListener(accountId, api);
       rt.status = "connected";
       rt.userName = await this._fetchSelfName(api);
 
@@ -176,7 +204,7 @@ class ZaloManager {
     this.emitStatus();
 
     const zalo = new Zalo({
-      selfListen: false,
+      selfListen: true,
       checkUpdate: false,
       logging: false,
       imageMetadataGetter,
@@ -228,6 +256,7 @@ class ZaloManager {
       .then(async (api) => {
         rt.qrAbort = null;
         rt.api = api;
+        this._attachSelfMessageListener(accountId, api);
         rt.status = "connected";
         rt.userName = await this._fetchSelfName(api);
         onQREvent({ accountId, type: "connected", userName: rt.userName });
@@ -316,8 +345,8 @@ class ZaloManager {
     return groups;
   }
 
-  // Đẩy tin nhắn và tệp vào hàng đợi riêng của từng nick Zalo, có timeout 25s chống treo hàng đợi
-  enqueueSend(accountId, groupId, text, files, delayMs = 1200) {
+  // Đẩy tin nhắn và tệp vào hàng đợi riêng của từng nick Zalo, hỗ trợ khung Quote thật & timeout 25s
+  enqueueSend(accountId, groupId, text, files, delayMs = 1200, quoteObj = null) {
     const rt = this._getRuntime(accountId);
     const task = rt.sendQueue.then(async () => {
       if (!rt.api) throw new Error(`Tài khoản Zalo ${accountId} chưa đăng nhập`);
@@ -326,22 +355,26 @@ class ZaloManager {
       if (validFiles.length > 0) {
         payload.attachments = validFiles;
       }
-      if (!payload.msg.trim() && validFiles.length === 0) return;
+      if (quoteObj && payload.msg.trim()) {
+        payload.quote = quoteObj;
+      }
+      if (!payload.msg.trim() && validFiles.length === 0) return null;
 
-      // Bọc sendMessage bằng timeout 25s; nếu upload tệp lỗi/treo nhưng có chữ thì fallback gửi chữ
+      // Bọc sendMessage bằng timeout 25s; nếu upload tệp hoặc quote lỗi thì fallback gửi chữ an toàn
+      let sentRes = null;
       try {
-        await withTimeout(
+        sentRes = await withTimeout(
           rt.api.sendMessage(payload, String(groupId), ThreadType.Group),
           ZALO_SEND_TIMEOUT_MS,
           `Zalo sendMessage quá thời gian (${ZALO_SEND_TIMEOUT_MS / 1000}s)`
         );
       } catch (err) {
-        if (validFiles.length > 0 && payload.msg.trim()) {
+        if ((validFiles.length > 0 || quoteObj) && payload.msg.trim()) {
           this.emitLog(
             "warn",
-            `[Zalo:${accountId}] Gửi kèm tệp tới ${groupId} lỗi (${err.message || err}) → thử gửi lại phần chữ`
+            `[Zalo:${accountId}] Gửi kèm tệp/quote tới ${groupId} lỗi (${err.message || err}) → thử gửi lại phần chữ`
           );
-          await withTimeout(
+          sentRes = await withTimeout(
             rt.api.sendMessage({ msg: payload.msg }, String(groupId), ThreadType.Group),
             ZALO_TEXT_FALLBACK_TIMEOUT_MS,
             `Zalo gửi chữ dự phòng quá thời gian (${ZALO_TEXT_FALLBACK_TIMEOUT_MS / 1000}s)`
@@ -353,6 +386,9 @@ class ZaloManager {
 
       const wait = Math.max(300, Number(delayMs) || 1200);
       await new Promise((r) => setTimeout(r, wait));
+      const attId = sentRes?.attachment?.[0]?.msgId;
+      const txtId = sentRes?.message?.msgId;
+      return attId || txtId || null;
     });
     rt.sendQueue = task.catch(() => {});
     return task;

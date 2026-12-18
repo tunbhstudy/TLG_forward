@@ -264,6 +264,8 @@ class TelegramManager {
     this._polling = false;
     this._lastSeenMsgId = new Map();
     this._replyMap = new Map();
+    this._zaloReplyMap = new Map();
+    this._chatDispatchQueue = new Map();
     this._startPoller();
   }
 
@@ -733,8 +735,24 @@ class TelegramManager {
     }, new Album({}));
   }
 
+  // Xếp hàng tuần tự (FIFO) theo từng nhóm nguồn để tin ảnh luôn xử lý xong trước tin chữ đến sau
+  _handleMessages(sourceAccountId, messages, eventChatId) {
+    const first = messages && messages[0];
+    const chatId = extractChatId(first, eventChatId);
+    const normIncoming = normalizeChatId(chatId);
+    if (!normIncoming) return Promise.resolve();
+
+    const queueKey = `${sourceAccountId}:${normIncoming}`;
+    const prev = this._chatDispatchQueue.get(queueKey) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => this._handleMessagesInternal(sourceAccountId, messages, eventChatId));
+    this._chatDispatchQueue.set(queueKey, next);
+    return next;
+  }
+
   // Lọc luật khớp đúng nick nguồn + nhóm nguồn, tải media 1 lần rồi fan-out sang nhiều đích TG & Zalo
-  async _handleMessages(sourceAccountId, messages, eventChatId) {
+  async _handleMessagesInternal(sourceAccountId, messages, eventChatId) {
     const sourceRt = this._getRuntime(sourceAccountId);
     if (!sourceRt.client) return;
 
@@ -957,17 +975,37 @@ class TelegramManager {
 
           try {
             const keepReply = rule.preserveReply !== false && replyToSourceId > 0;
+            const zaloMapKey = `${dest.accountId}:${dest.groupId}:${normIncoming}:${replyToSourceId}`;
+            const mappedZaloMsgId = keepReply ? this._zaloReplyMap.get(zaloMapKey) : null;
+            const nativeQuote =
+              mappedZaloMsgId && typeof this.zaloManager.getQuoteByMsgId === "function"
+                ? this.zaloManager.getQuoteByMsgId(dest.accountId, mappedZaloMsgId)
+                : null;
             const zaloText =
-              keepReply && replySnippet
+              keepReply && !nativeQuote && replySnippet
                 ? formatReplyQuote(replySnippet, finalText)
                 : finalText;
-            await this.zaloManager.enqueueSend(
+            const sentZaloMsgId = await this.zaloManager.enqueueSend(
               dest.accountId,
               dest.groupId,
               zaloText,
               filesForRule,
-              rule.zaloDelayMs
+              rule.zaloDelayMs,
+              nativeQuote
             );
+            if (sentZaloMsgId) {
+              for (const m of messages || []) {
+                if (!m || !m.id) continue;
+                this._zaloReplyMap.set(
+                  `${dest.accountId}:${dest.groupId}:${normIncoming}:${m.id}`,
+                  sentZaloMsgId
+                );
+              }
+              while (this._zaloReplyMap.size > 5000) {
+                const oldest = this._zaloReplyMap.keys().next().value;
+                this._zaloReplyMap.delete(oldest);
+              }
+            }
             this.dedupeStore.commit(msgKey);
             if (contentKey) this.dedupeStore.commit(contentKey);
             this.emitLog(

@@ -62,6 +62,7 @@ function createDefaultConfig() {
       },
     ],
     rules: [],
+    users: [],
   };
 }
 
@@ -132,6 +133,7 @@ function normalizeConfig(raw) {
     tgAccounts: Array.isArray(raw.tgAccounts) ? raw.tgAccounts : [],
     zaloAccounts: Array.isArray(raw.zaloAccounts) ? raw.zaloAccounts : [],
     rules: Array.isArray(raw.rules) ? raw.rules : [],
+    users: Array.isArray(raw.users) ? raw.users : [],
   };
 }
 

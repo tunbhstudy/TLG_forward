@@ -236,6 +236,8 @@ const UI_HTML = `<!DOCTYPE html>
     <div class="badge"><span id="dotTgSummary" class="dot"></span><span id="lblTgSummary">Telegram: 0/0</span></div>
     <div class="badge"><span id="dotZaloSummary" class="dot"></span><span id="lblZaloSummary">Zalo: 0/0</span></div>
     <button id="btnRelayToggle" class="success" onclick="toggleRelay()">Bắt đầu chạy</button>
+    <span id="userBadge" class="badge" style="display:none;"></span>
+    <button id="btnWebLogout" class="sm" style="display:none;" onclick="webLogout()">Đăng xuất</button>
   </div>
 </header>
 
@@ -245,6 +247,7 @@ const UI_HTML = `<!DOCTYPE html>
     <button class="tab-btn" onclick="switchTab('rules', this)">2. Cấu hình Luồng (Nhiều nguồn → Nhiều đích)</button>
     <button class="tab-btn" onclick="switchTab('logs', this)">3. Nhật ký (Live Log)</button>
     <button class="tab-btn" onclick="switchTab('guide', this)">4. Hướng dẫn sử dụng</button>
+    <button id="tabBtnUsers" class="tab-btn" style="display:none;" onclick="switchTab('users', this); loadUsers();">5. Thành viên (Superadmin)</button>
   </div>
 
   <!-- TAB 1: MULTI ACCOUNTS -->
@@ -396,6 +399,35 @@ const UI_HTML = `<!DOCTYPE html>
       <div class="callout warn"><b>Lưu ý an toàn:</b> Không chia sẻ thư mục <span class="code-inline">data\\</span> (vì chứa phiên đăng nhập thật). Khuyên dùng nick Telegram/Zalo phụ khi chạy với nhóm có tần suất tin nhắn rất lớn để tránh giới hạn <span class="code-inline">FloodWait</span> hoặc khóa phiên tạm thời.</div>
     </div>
   </div>
+
+  <!-- TAB 5: MEMBERS (SUPERADMIN ONLY) -->
+  <div id="tab-users" class="tab-panel">
+    <div class="card">
+      <h3>Tạo tài khoản thành viên mới</h3>
+      <div class="row">
+        <div class="grow">
+          <label>Tên đăng nhập (3-32 ký tự: a-z, 0-9, _, ., -)</label>
+          <input id="newUserUsername" type="text" placeholder="vd: thanhvien1" />
+        </div>
+        <div class="grow">
+          <label>Tên hiển thị</label>
+          <input id="newUserDisplay" type="text" placeholder="vd: Thành viên 1" />
+        </div>
+        <div class="grow">
+          <label>Mật khẩu (tối thiểu 6 ký tự)</label>
+          <input id="newUserPassword" type="password" placeholder="••••••" />
+        </div>
+      </div>
+      <div class="row" style="margin-top:12px;">
+        <button class="primary" onclick="createMember()">+ Tạo thành viên</button>
+        <button onclick="loadUsers()">Làm mới danh sách</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Danh sách thành viên được phép đăng nhập</h3>
+      <div id="usersListContainer" class="hint">Đang tải...</div>
+    </div>
+  </div>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -409,6 +441,8 @@ let qrStateByAcc = {};
 let rules = [];
 let collapsedRuleIds = new Set();
 let autoLoadingIds = new Set();
+let currentUser = null;
+let authEnabled = false;
 
 /** Hiển thị thông báo nổi góc dưới bên phải. */
 function showToast(msg) {
@@ -480,6 +514,21 @@ function renderHeader() {
   const dedupeLbl = document.getElementById("dedupeLbl");
   if (dedupeLbl) {
     dedupeLbl.textContent = "Chống lặp: " + (state.dedupeCount || 0) + " khóa";
+  }
+
+  // Hiển thị thông tin tài khoản web và Tab Thành viên nếu là superadmin
+  const uBadge = document.getElementById("userBadge");
+  const btnLogout = document.getElementById("btnWebLogout");
+  const tabUsers = document.getElementById("tabBtnUsers");
+  if (authEnabled && currentUser) {
+    uBadge.style.display = "inline-flex";
+    uBadge.textContent = currentUser.username + " (" + currentUser.role + ")";
+    btnLogout.style.display = "inline-block";
+    tabUsers.style.display = currentUser.role === "superadmin" ? "inline-block" : "none";
+  } else {
+    uBadge.style.display = "none";
+    btnLogout.style.display = "none";
+    tabUsers.style.display = "none";
   }
 }
 
@@ -1249,6 +1298,93 @@ async function clearLogs() {
   document.getElementById("logBox").innerHTML = "";
 }
 
+/** Đăng xuất phiên Web UI hiện tại và quay lại màn hình đăng nhập. */
+async function webLogout() {
+  await api("/api/auth/logout", "POST");
+  location.reload();
+}
+
+/** Tải danh sách tài khoản thành viên (chỉ dành cho superadmin). */
+async function loadUsers() {
+  const el = document.getElementById("usersListContainer");
+  if (!el) return;
+  try {
+    const res = await api("/api/users");
+    const list = res.users || [];
+    if (list.length === 0) {
+      el.innerHTML = '<div class="hint">Chưa có thành viên nào (hiện chỉ có superadmin).</div>';
+      return;
+    }
+    el.innerHTML = list.map(u => \`
+      <div class="sub-box row" style="justify-content:space-between;">
+        <div>
+          <b>\${escapeHtml(u.username)}</b> (\${escapeHtml(u.displayName)})
+          <span class="hint" style="display:inline;margin-left:8px;">\${u.disabled ? "Đang khóa" : "Đang hoạt động"}</span>
+        </div>
+        <div class="row">
+          <button class="sm" onclick="toggleMemberDisabled('\${escapeHtml(u.username)}', \${!u.disabled})">\${u.disabled ? "Mở khóa" : "Khóa"}</button>
+          <button class="sm" onclick="resetMemberPassword('\${escapeHtml(u.username)}')">Đổi mật khẩu</button>
+          <button class="danger sm" onclick="deleteMember('\${escapeHtml(u.username)}')">Xóa</button>
+        </div>
+      </div>
+    \`).join("");
+  } catch (e) {
+    el.innerHTML = '<div class="hint">Lỗi: ' + escapeHtml(e.message) + '</div>';
+  }
+}
+
+/** Tạo tài khoản thành viên mới (superadmin). */
+async function createMember() {
+  try {
+    const username = document.getElementById("newUserUsername").value.trim();
+    const displayName = document.getElementById("newUserDisplay").value.trim();
+    const password = document.getElementById("newUserPassword").value;
+    await api("/api/users", "POST", { username, displayName, password });
+    document.getElementById("newUserUsername").value = "";
+    document.getElementById("newUserDisplay").value = "";
+    document.getElementById("newUserPassword").value = "";
+    showToast("Đã tạo thành viên " + username);
+    loadUsers();
+  } catch (e) {
+    showToast("Lỗi: " + e.message);
+  }
+}
+
+/** Khóa hoặc mở khóa tài khoản thành viên. */
+async function toggleMemberDisabled(username, disabled) {
+  try {
+    await api("/api/users/" + encodeURIComponent(username), "PATCH", { disabled });
+    showToast(disabled ? "Đã khóa " + username : "Đã mở khóa " + username);
+    loadUsers();
+  } catch (e) {
+    showToast("Lỗi: " + e.message);
+  }
+}
+
+/** Đặt lại mật khẩu cho một thành viên. */
+async function resetMemberPassword(username) {
+  const pw = prompt("Nhập mật khẩu mới cho " + username + " (tối thiểu 6 ký tự):");
+  if (!pw) return;
+  try {
+    await api("/api/users/" + encodeURIComponent(username), "PATCH", { password: pw });
+    showToast("Đã đổi mật khẩu cho " + username);
+  } catch (e) {
+    showToast("Lỗi: " + e.message);
+  }
+}
+
+/** Xóa vĩnh viễn tài khoản thành viên và thu hồi phiên ngay lập tức. */
+async function deleteMember(username) {
+  if (!confirm("Xóa thành viên " + username + "?")) return;
+  try {
+    await api("/api/users/" + encodeURIComponent(username), "DELETE");
+    showToast("Đã xóa thành viên " + username);
+    loadUsers();
+  } catch (e) {
+    showToast("Lỗi: " + e.message);
+  }
+}
+
 /** Xóa bộ nhớ chống lặp dedupe.json trên máy chủ. */
 async function clearDedupe() {
   if (!confirm("Xóa toàn bộ lịch sử chống lặp?")) return;
@@ -1264,7 +1400,9 @@ function connectWS() {
     const msg = JSON.parse(ev.data);
     // Đồng bộ toàn bộ trạng thái khi mở trang hoặc khi có cập nhật từ server
     if (msg.type === "init") {
-      state = { telegram: msg.data.telegram, zalo: msg.data.zalo, config: msg.data.config };
+      state = { telegram: msg.data.telegram, zalo: msg.data.zalo, config: msg.data.config, dedupeCount: msg.data.dedupeCount };
+      authEnabled = Boolean(msg.data.authEnabled);
+      currentUser = msg.data.currentUser || null;
       rules = JSON.parse(JSON.stringify(msg.data.config?.rules || []));
       renderHeader();
       renderTgAccounts();
