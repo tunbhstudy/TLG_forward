@@ -407,6 +407,7 @@ let zaloGroupsByAcc = {};
 let qrStateByAcc = {};
 let rules = [];
 let collapsedRuleIds = new Set();
+let autoLoadingIds = new Set();
 
 /** Hiển thị thông báo nổi góc dưới bên phải. */
 function showToast(msg) {
@@ -1077,6 +1078,44 @@ async function loadSingleZaloGroups(id) {
   }
 }
 
+/** Tự động tải ngầm danh sách nhóm cho các nick vừa kết nối mà chưa có dữ liệu tên nhóm. */
+function autoLoadGroupsIfNeeded() {
+  const tgAccs = (state.telegram?.accounts || []).filter(
+    a => a.status === "connected" && !tgChatsByAcc[a.id] && !autoLoadingIds.has("tg:" + a.id)
+  );
+  const zAccs = (state.zalo?.accounts || []).filter(
+    a => a.status === "connected" && !zaloGroupsByAcc[a.id] && !autoLoadingIds.has("zalo:" + a.id)
+  );
+  if (tgAccs.length === 0 && zAccs.length === 0) return;
+
+  // Tải song song danh sách nhóm của từng nick mới kết nối và vẽ lại dropdown ngay khi có dữ liệu
+  tgAccs.forEach(a => {
+    const k = "tg:" + a.id;
+    autoLoadingIds.add(k);
+    api("/api/tg/accounts/" + encodeURIComponent(a.id) + "/chats")
+      .then(r => {
+        tgChatsByAcc[a.id] = r.chats || [];
+        updateListStats();
+        renderRules();
+      })
+      .catch(() => {})
+      .finally(() => autoLoadingIds.delete(k));
+  });
+
+  zAccs.forEach(a => {
+    const k = "zalo:" + a.id;
+    autoLoadingIds.add(k);
+    api("/api/zalo/accounts/" + encodeURIComponent(a.id) + "/groups")
+      .then(r => {
+        zaloGroupsByAcc[a.id] = r.groups || [];
+        updateListStats();
+        renderRules();
+      })
+      .catch(() => {})
+      .finally(() => autoLoadingIds.delete(k));
+  });
+}
+
 /** Tải đồng loạt danh sách nhóm của mọi nick Telegram và Zalo đang kết nối. */
 async function loadAllGroups() {
   showToast("Đang tải danh sách nhóm các nick đã kết nối...");
@@ -1145,6 +1184,7 @@ function connectWS() {
       renderTgAccounts();
       renderZaloAccounts();
       renderRules();
+      autoLoadGroupsIfNeeded();
       const box = document.getElementById("logBox");
       box.innerHTML = "";
       (msg.data.logs || []).forEach(appendLog);
@@ -1154,6 +1194,7 @@ function connectWS() {
       renderTgAccounts();
       renderZaloAccounts();
       renderRules();
+      autoLoadGroupsIfNeeded();
     } else if (msg.type === "log") {
       appendLog(msg.data);
     } else if (msg.type === "zalo_qr") {
