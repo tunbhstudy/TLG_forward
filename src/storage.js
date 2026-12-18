@@ -1,6 +1,6 @@
 /**
- * Quản lý lưu trữ cấu hình đa tài khoản (config.json) trong thư mục data/
- * đặt ngay cạnh file thực thi .exe, kèm cơ chế tự nâng cấp từ schema v1 lên v2.
+ * Quản lý lưu trữ cấu hình đa tài khoản: tự động dùng Neon Postgres khi có DATABASE_URL
+ * hoặc lưu cục bộ tại data/config.json cạnh file thực thi .exe khi chạy offline/local.
  */
 const fs = require("fs");
 const path = require("path");
@@ -27,6 +27,15 @@ function getDataDir() {
 const DATA_DIR = getDataDir();
 const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const LEGACY_ZALO_CREDS_PATH = path.join(DATA_DIR, "zalo_creds.json");
+
+let activeCloudDb = null;
+
+/**
+ * Gắn adapter Neon CloudDb để mọi thao tác lưu/đọc tự động đồng bộ lên đám mây.
+ */
+function attachCloudDb(cloudDb) {
+  activeCloudDb = cloudDb && cloudDb.enabled ? cloudDb : null;
+}
 
 /**
  * Tạo cấu hình mặc định rỗng theo schema v2 hỗ trợ nhiều nick Telegram và Zalo.
@@ -110,7 +119,24 @@ function migrateV1ToV2(raw) {
 }
 
 /**
- * Đọc tệp config.json, tự động nâng cấp từ v1 nếu cần và chuẩn hóa mảng tài khoản/luồng.
+ * Chuẩn hóa đối tượng cấu hình thô sang schema v2.
+ */
+function normalizeConfig(raw) {
+  if (!raw) return createDefaultConfig();
+  if (!raw.version || raw.version < 2) {
+    return migrateV1ToV2(raw);
+  }
+  return {
+    version: 2,
+    relayRunning: Boolean(raw.relayRunning),
+    tgAccounts: Array.isArray(raw.tgAccounts) ? raw.tgAccounts : [],
+    zaloAccounts: Array.isArray(raw.zaloAccounts) ? raw.zaloAccounts : [],
+    rules: Array.isArray(raw.rules) ? raw.rules : [],
+  };
+}
+
+/**
+ * Đọc tệp config.json cục bộ, tự động nâng cấp từ v1 nếu cần.
  */
 function loadConfig() {
   try {
@@ -128,34 +154,50 @@ function loadConfig() {
     }
 
     const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+    const normalized = normalizeConfig(raw);
     if (!raw.version || raw.version < 2) {
-      const migrated = migrateV1ToV2(raw);
-      saveConfig(migrated);
-      return migrated;
+      saveConfig(normalized);
     }
-
-    return {
-      version: 2,
-      relayRunning: Boolean(raw.relayRunning),
-      tgAccounts: Array.isArray(raw.tgAccounts) ? raw.tgAccounts : [],
-      zaloAccounts: Array.isArray(raw.zaloAccounts) ? raw.zaloAccounts : [],
-      rules: Array.isArray(raw.rules) ? raw.rules : [],
-    };
+    return normalized;
   } catch {
     return createDefaultConfig();
   }
 }
 
 /**
- * Ghi đè cấu hình hiện tại xuống tệp config.json.
+ * Nạp cấu hình ưu tiên từ Neon Postgres nếu được cấu hình, ngược lại dùng tệp cục bộ.
+ */
+async function loadConfigAsync() {
+  if (activeCloudDb) {
+    const cloudRaw = await activeCloudDb.loadConfig();
+    if (cloudRaw) {
+      return normalizeConfig(cloudRaw);
+    }
+    const initial = createDefaultConfig();
+    await activeCloudDb.saveConfig(initial);
+    return initial;
+  }
+  return loadConfig();
+}
+
+/**
+ * Lưu cấu hình xuống Neon Postgres (nếu đang bật chế độ Cloud) và/hoặc tệp config.json cục bộ.
  */
 function saveConfig(cfg) {
+  if (activeCloudDb) {
+    activeCloudDb.saveConfig(cfg).catch((err) => {
+      console.error("[Neon] Lỗi lưu cấu hình:", err.message || err);
+    });
+    return;
+  }
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), "utf8");
 }
 
 module.exports = {
   DATA_DIR,
   CONFIG_PATH,
+  attachCloudDb,
   loadConfig,
+  loadConfigAsync,
   saveConfig,
 };

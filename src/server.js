@@ -1,29 +1,105 @@
 /**
- * Máy chủ HTTP + WebSocket cục bộ (127.0.0.1:3456) phục vụ giao diện Web UI đa tài khoản,
- * cung cấp API quản lý nhiều nick Telegram/Zalo, lưu luồng đa đích và phát log thời gian thực.
+ * Máy chủ HTTP + WebSocket phục vụ giao diện Web UI đa tài khoản:
+ * hỗ trợ chế độ Local (.exe/Termux/APK) và chế độ Cloud 24/7 (Neon Postgres + khóa mật khẩu UI_PASSWORD).
  */
 const http = require("http");
+const crypto = require("crypto");
 const { exec } = require("child_process");
 const express = require("express");
 const { WebSocketServer } = require("ws");
-const { loadConfig, saveConfig, DATA_DIR } = require("./storage");
-const { DedupeStore } = require("./dedupe");
+const { CloudDb } = require("./cloudDb");
+const {
+  attachCloudDb,
+  loadConfig,
+  loadConfigAsync,
+  saveConfig,
+  DATA_DIR,
+} = require("./storage");
+const { DedupeStore, DEDUPE_PATH } = require("./dedupe");
 const { ZaloManager } = require("./zaloManager");
 const { TelegramManager } = require("./telegramManager");
 const { UI_HTML } = require("./uiHtml");
 
 const PORT = Number(process.env.PORT || 3456);
-const HOST = "127.0.0.1";
+const DATABASE_URL = process.env.DATABASE_URL || "";
+const APP_SECRET = process.env.APP_SECRET || "";
+const UI_PASSWORD = process.env.UI_PASSWORD || "";
+const HOST = process.env.HOST || (DATABASE_URL || UI_PASSWORD ? "0.0.0.0" : "127.0.0.1");
+
+const cloudDb = new CloudDb(DATABASE_URL, APP_SECRET);
+attachCloudDb(cloudDb);
 
 let appConfig = loadConfig();
 const logHistory = [];
 const MAX_LOGS = 300;
+const AUTH_COOKIE = "tg_relay_auth";
+const authSignKey = crypto
+  .createHash("sha256")
+  .update(APP_SECRET || UI_PASSWORD || "local-fallback-key")
+  .digest();
+
+const LOGIN_HTML = `<!DOCTYPE html>
+<html lang="vi"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>Đăng nhập - TG Zalo Relay</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;}
+.box{width:340px;background:#161b22;border:1px solid #30363d;border-radius:10px;padding:24px;}
+h2{margin:0 0 12px;font-size:18px;}input{width:100%;box-sizing:border-box;padding:10px;border-radius:7px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;margin-bottom:12px;}
+button{width:100%;padding:10px;border-radius:7px;border:none;background:#2f81f7;color:#fff;font-weight:600;cursor:pointer;}
+.err{color:#f85149;font-size:13px;margin-top:8px;min-height:18px;}</style></head>
+<body><div class="box"><h2>TG → TG &amp; Zalo Relay</h2>
+<input id="pw" type="password" placeholder="Nhập mật khẩu quản trị (UI_PASSWORD)" onkeydown="if(event.key==='Enter')login()"/>
+<button onclick="login()">Đăng nhập</button><div id="err" class="err"></div></div>
+<script>async function login(){const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});
+if(r.ok){location.reload();}else{document.getElementById('err').textContent='Sai mật khẩu';}}</script></body></html>`;
+
+/**
+ * Tạo token cookie đăng nhập đã ký HMAC-SHA256 từ UI_PASSWORD.
+ */
+function buildAuthToken() {
+  return crypto.createHmac("sha256", authSignKey).update(`ok:${UI_PASSWORD}`).digest("hex");
+}
+
+/**
+ * So sánh chuỗi an toàn theo thời gian hằng để chống timing attack.
+ */
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a || ""));
+  const bb = Buffer.from(String(b || ""));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+/**
+ * Kiểm tra request HTTP/WebSocket đã có cookie xác thực hợp lệ hay chưa (luôn pass nếu không đặt UI_PASSWORD).
+ */
+function isAuthenticated(req) {
+  if (!UI_PASSWORD) return true;
+  const cookieHeader = String(req.headers.cookie || "");
+  const match = cookieHeader
+    .split(";")
+    .map((c) => c.trim())
+    .find((c) => c.startsWith(`${AUTH_COOKIE}=`));
+  if (!match) return false;
+  const token = match.slice(AUTH_COOKIE.length + 1);
+  return safeEqual(token, buildAuthToken());
+}
 
 const app = express();
 app.use(express.json({ limit: "4mb" }));
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ noServer: true });
+
+server.on("upgrade", (req, socket, head) => {
+  if (!isAuthenticated(req)) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit("connection", ws, req);
+  });
+});
 
 /**
  * Gửi gói tin JSON tới toàn bộ trình duyệt Web UI đang kết nối WebSocket.
@@ -54,7 +130,7 @@ function emitLog(level, text) {
 
 let zaloManager;
 let tgManager;
-const dedupeStore = new DedupeStore();
+const dedupeStore = new DedupeStore(DEDUPE_PATH, cloudDb);
 
 /**
  * Tạo snapshot trạng thái an toàn (ẩn session/cookie thô) gửi cho giao diện Web UI.
@@ -64,10 +140,11 @@ function buildStatusPayload() {
     telegram: tgManager.getStates(),
     zalo: { accounts: zaloManager.getStates() },
     dedupeCount: dedupeStore.size(),
+    storageMode: cloudDb.enabled ? "Neon Postgres (Cloud)" : "Local Disk",
     config: {
       relayRunning: appConfig.relayRunning,
       rules: appConfig.rules || [],
-      dataDir: DATA_DIR,
+      dataDir: cloudDb.enabled ? "Neon Postgres (Cloud)" : DATA_DIR,
     },
   };
 }
@@ -114,13 +191,44 @@ wss.on("connection", (ws) => {
   );
 });
 
-app.get("/", (_req, res) => {
-  res.setHeader("Content-Type", "text/html; charset=utf-8");
-  res.send(UI_HTML);
+// Public healthcheck & login endpoint
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    port: PORT,
+    storageMode: cloudDb.enabled ? "neon" : "local",
+    authEnabled: Boolean(UI_PASSWORD),
+  });
 });
 
-app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, port: PORT, dataDir: DATA_DIR });
+app.post("/api/auth/login", (req, res) => {
+  if (!UI_PASSWORD) return res.json({ ok: true });
+  const inputPw = String(req.body?.password || "");
+  if (!safeEqual(inputPw, UI_PASSWORD)) {
+    return res.status(401).json({ ok: false, error: "Sai mật khẩu" });
+  }
+  const token = buildAuthToken();
+  res.setHeader(
+    "Set-Cookie",
+    `${AUTH_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
+  );
+  return res.json({ ok: true });
+});
+
+app.get("/", (req, res) => {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  if (!isAuthenticated(req)) {
+    return res.send(LOGIN_HTML);
+  }
+  return res.send(UI_HTML);
+});
+
+// Middleware bảo vệ toàn bộ API quản trị khi có UI_PASSWORD
+app.use("/api", (req, res, next) => {
+  if (!isAuthenticated(req)) {
+    return res.status(401).json({ ok: false, error: "Unauthorized" });
+  }
+  return next();
 });
 
 app.get("/api/state", (_req, res) => {
@@ -259,24 +367,43 @@ app.post("/api/dedupe/clear", (_req, res) => {
 });
 
 /**
- * Tự động mở giao diện Web UI trên trình duyệt mặc định của Windows khi khởi chạy.
+ * Tự động mở giao diện Web UI trên trình duyệt mặc định của Windows khi chạy cục bộ.
  */
 function openBrowser(url) {
-  if (process.env.NO_OPEN === "1") return;
+  if (process.env.NO_OPEN === "1" || DATABASE_URL) return;
   if (process.platform === "win32") {
     exec(`start "" "${url}"`);
   }
 }
 
-server.listen(PORT, HOST, async () => {
-  const url = `http://${HOST}:${PORT}`;
-  console.log("========================================");
-  console.log("  TG → TG & ZALO RELAY (MULTI-ACCOUNT)");
-  console.log(`  UI:   ${url}`);
-  console.log(`  Data: ${DATA_DIR}`);
-  console.log("========================================");
-  openBrowser(url);
-  await Promise.allSettled([tgManager.autoConnectAll(), zaloManager.autoLoginAll()]);
+/**
+ * Khởi tạo Neon Postgres (nếu có DATABASE_URL), nạp cấu hình + dedupe rồi mở HTTP server.
+ */
+async function bootstrap() {
+  if (cloudDb.enabled) {
+    console.log("[Neon] Đang kết nối và khởi tạo bảng trên Neon Postgres...");
+    await cloudDb.init();
+    appConfig = await loadConfigAsync();
+    await dedupeStore.initCloud();
+    console.log(`[Neon] Đã nạp cấu hình (${appConfig.rules.length} luồng) & ${dedupeStore.size()} khóa chống lặp`);
+  }
+
+  server.listen(PORT, HOST, async () => {
+    const url = `http://${HOST}:${PORT}`;
+    console.log("========================================");
+    console.log("  TG → TG & ZALO RELAY (MULTI-ACCOUNT)");
+    console.log(`  UI:      ${url}`);
+    console.log(`  Storage: ${cloudDb.enabled ? "Neon Postgres (Cloud)" : DATA_DIR}`);
+    console.log(`  Auth:    ${UI_PASSWORD ? "UI_PASSWORD ON" : "OFF (local)"}`);
+    console.log("========================================");
+    openBrowser(url);
+    await Promise.allSettled([tgManager.autoConnectAll(), zaloManager.autoLoginAll()]);
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error("[FATAL] Không thể khởi động máy chủ:", err);
+  process.exit(1);
 });
 
 process.on("SIGINT", async () => {
