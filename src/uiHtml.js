@@ -403,6 +403,7 @@ const UI_HTML = `<!DOCTYPE html>
 <script>
 let state = { telegram: { relayActive: false, accounts: [] }, zalo: { accounts: [] }, config: { rules: [] } };
 let tgChatsByAcc = {};
+let tgTopicsByKey = {};
 let zaloGroupsByAcc = {};
 let qrStateByAcc = {};
 let rules = [];
@@ -644,6 +645,30 @@ function tgChatOptions(accountId, selectedId) {
   return ['<option value="">-- Chọn nhanh nhóm TG (' + list.length + ') --</option>'].concat(opts).join("");
 }
 
+/** Tạo thẻ option Forum Topic cho nhóm đích Telegram (nếu nhóm bật Topics). */
+function tgTopicOptions(accountId, chatId, selectedTopicId) {
+  const key = accountId + ":" + String(chatId || "").trim();
+  const list = tgTopicsByKey[key] || [];
+  const sel = String(selectedTopicId || "").trim();
+  let matched = false;
+
+  // Đánh dấu selected đúng topic theo topicId
+  const opts = list.map(t => {
+    const tid = String(t.id);
+    const isSel = Boolean(sel) && tid === sel;
+    if (isSel) matched = true;
+    return '<option value="' + escapeHtml(tid) + '"' + (isSel ? ' selected' : '') + '>#' + escapeHtml(t.title) + ' (Topic ' + tid + ')</option>';
+  });
+
+  if (sel && !matched) {
+    opts.unshift('<option value="' + escapeHtml(sel) + '" selected>Topic ID: ' + escapeHtml(sel) + '</option>');
+  }
+  const placeholder = list.length > 0
+    ? "-- Không chọn Topic (gửi vào General) --"
+    : "-- Topic (bấm ↻ nếu là nhóm Forum) --";
+  return ['<option value="">' + placeholder + '</option>'].concat(opts).join("");
+}
+
 /** Tạo thẻ option nhóm Zalo thuộc về đúng nick đã chọn và đánh dấu selected. */
 function zaloGroupOptions(accountId, selectedId) {
   const list = zaloGroupsByAcc[accountId] || [];
@@ -690,8 +715,10 @@ function renderRules() {
       </div>
     \`).join("");
 
-    // Dựng danh sách dòng đích Telegram (nhiều nhóm/kênh, chọn được nick gửi riêng)
-    const tgDestRows = tgDests.map((d, dIdx) => \`
+    // Dựng danh sách dòng đích Telegram (nhiều nhóm/kênh, hỗ trợ chọn nick gửi riêng và Forum Topic)
+    const tgDestRows = tgDests.map((d, dIdx) => {
+      const sendAcc = d.accountId || r.sourceTgAccountId;
+      return \`
       <div class="dest-row">
         <select class="acc-sel" onchange="updateTgDest(\${i}, \${dIdx}, 'accountId', this.value)">
           \${tgAccountOptions(d.accountId)}
@@ -699,11 +726,18 @@ function renderRules() {
         <input type="text" value="\${escapeHtml(d.chatId || "")}" placeholder="-1009876543210 hoặc @channel"
           onchange="updateTgDest(\${i}, \${dIdx}, 'chatId', this.value)" />
         <select class="chat-sel" onchange="if(this.value){ updateTgDest(\${i}, \${dIdx}, 'chatId', this.value); }">
-          \${tgChatOptions(d.accountId || r.sourceTgAccountId, d.chatId)}
+          \${tgChatOptions(sendAcc, d.chatId)}
         </select>
+        <input type="text" style="max-width:95px;" value="\${escapeHtml(d.topicId || "")}" placeholder="Topic ID"
+          onchange="updateTgDest(\${i}, \${dIdx}, 'topicId', this.value)" />
+        <select style="flex:0.9;min-width:150px;" onchange="updateTgDest(\${i}, \${dIdx}, 'topicId', this.value)">
+          \${tgTopicOptions(sendAcc, d.chatId, d.topicId)}
+        </select>
+        <button class="sm" title="Tải danh sách Topic của nhóm này" onclick="loadTopicsForDest('\${escapeHtml(sendAcc)}', '\${escapeHtml(d.chatId || "")}', true)">↻</button>
         <button class="danger sm" onclick="removeTgDest(\${i}, \${dIdx})">×</button>
       </div>
-    \`).join("");
+    \`;
+    }).join("");
 
     // Dựng danh sách dòng đích Zalo (nhiều nhóm Zalo, chọn được nick Zalo riêng)
     const zaloDestRows = zaloDests.map((d, dIdx) => \`
@@ -899,14 +933,47 @@ function removeSourceId(ruleIdx, sIdx) {
 function addTgDest(ruleIdx) {
   const defAcc = rules[ruleIdx].sourceTgAccountId || state.telegram?.accounts?.[0]?.id || "";
   if (!Array.isArray(rules[ruleIdx].tgDestinations)) rules[ruleIdx].tgDestinations = [];
-  rules[ruleIdx].tgDestinations.push({ accountId: defAcc, chatId: "" });
+  rules[ruleIdx].tgDestinations.push({ accountId: defAcc, chatId: "", topicId: "" });
   renderRules();
 }
 
-/** Cập nhật thông tin một đích Telegram trong luồng. */
+/** Cập nhật thông tin một đích Telegram trong luồng và tự tải Topic nếu đổi nhóm. */
 function updateTgDest(ruleIdx, dIdx, key, val) {
-  rules[ruleIdx].tgDestinations[dIdx][key] = val.trim();
+  rules[ruleIdx].tgDestinations[dIdx][key] = String(val || "").trim();
+  if (key === "chatId" || key === "accountId") {
+    const dest = rules[ruleIdx].tgDestinations[dIdx];
+    const accId = dest.accountId || rules[ruleIdx].sourceTgAccountId;
+    if (accId && dest.chatId) {
+      loadTopicsForDest(accId, dest.chatId, false);
+    }
+  }
   renderRules();
+}
+
+/** Tải danh sách Forum Topics của một nhóm đích Telegram. */
+async function loadTopicsForDest(accountId, chatId, notify = false) {
+  if (!accountId || !chatId) return;
+  const key = accountId + ":" + String(chatId).trim();
+  if (autoLoadingIds.has("topic:" + key)) return;
+  autoLoadingIds.add("topic:" + key);
+  try {
+    const res = await api(
+      "/api/tg/accounts/" + encodeURIComponent(accountId) + "/topics?chatId=" + encodeURIComponent(chatId)
+    );
+    tgTopicsByKey[key] = res.topics || [];
+    renderRules();
+    if (notify) {
+      showToast(
+        tgTopicsByKey[key].length > 0
+          ? "Đã tải " + tgTopicsByKey[key].length + " Topic của nhóm"
+          : "Nhóm này không bật Forum Topics"
+      );
+    }
+  } catch (e) {
+    if (notify) showToast("Lỗi tải Topic: " + e.message);
+  } finally {
+    autoLoadingIds.delete("topic:" + key);
+  }
 }
 
 /** Xóa một đích Telegram khỏi luồng. */
@@ -1113,6 +1180,20 @@ function autoLoadGroupsIfNeeded() {
       })
       .catch(() => {})
       .finally(() => autoLoadingIds.delete(k));
+  });
+
+  // Tự tải trước danh sách Topic cho các đích Telegram đã có sẵn trong rules
+  const connectedTgIds = new Set(
+    (state.telegram?.accounts || []).filter(a => a.status === "connected").map(a => a.id)
+  );
+  (rules || []).forEach(r => {
+    (r.tgDestinations || []).forEach(d => {
+      const accId = d.accountId || r.sourceTgAccountId;
+      const key = accId + ":" + String(d.chatId || "").trim();
+      if (accId && d.chatId && connectedTgIds.has(accId) && tgTopicsByKey[key] === undefined) {
+        loadTopicsForDest(accId, d.chatId, false);
+      }
+    });
   });
 }
 

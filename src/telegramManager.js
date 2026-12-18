@@ -5,7 +5,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { TelegramClient } = require("telegram");
+const { TelegramClient, Api } = require("telegram");
 const { StringSession } = require("telegram/sessions");
 const { NewMessage } = require("telegram/events");
 const { Album } = require("telegram/events/Album");
@@ -625,6 +625,52 @@ class TelegramManager {
     }));
   }
 
+  // Lấy danh sách Forum Topics (nếu nhóm đích bật Topics) để chọn trên giao diện
+  async listTopics(accountId, chatId) {
+    const rt = this._getRuntime(accountId);
+    if (!rt.client || rt.status !== "connected") {
+      throw new Error(`Tài khoản ${this._getLabel(accountId)} chưa kết nối`);
+    }
+    const target = this._parseTgTarget(chatId);
+    if (!target) return [];
+
+    /** Gọi MTProto channels.GetForumTopics và trả về mảng { id, title }. */
+    const fetchTopics = async () => {
+      const entity = await rt.client.getInputEntity(target);
+      const res = await rt.client.invoke(
+        new Api.channels.GetForumTopics({
+          channel: entity,
+          offsetDate: 0,
+          offsetId: 0,
+          offsetTopic: 0,
+          limit: 100,
+        })
+      );
+      return (res?.topics || [])
+        .filter((t) => t && t.id !== undefined)
+        .map((t) => ({
+          id: Number(t.id),
+          title: t.title || `Topic #${t.id}`,
+        }));
+    };
+
+    try {
+      return await fetchTopics();
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (msg.includes("Could not find the input entity")) {
+        await rt.client.getDialogs({ limit: 200 }).catch(() => {});
+        try {
+          return await fetchTopics();
+        } catch {
+          return [];
+        }
+      }
+      // Nhóm thường không bật Forum sẽ trả CHANNEL_FORUM_MISSING → trả mảng rỗng an toàn
+      return [];
+    }
+  }
+
   // Gắn 2 listener (tin đơn và album) lên client MTProto của từng nick Telegram
   _registerHandlers(accountId) {
     const rt = this._getRuntime(accountId);
@@ -799,17 +845,21 @@ class TelegramManager {
             continue;
           }
 
-          const msgKey = buildMsgKey("tg", dest.chatId, normIncoming, msgUniqueId);
+          const topicNum = dest.topicId ? Number(dest.topicId) : 0;
+          const validTopicId = Number.isInteger(topicNum) && topicNum > 0 ? topicNum : 0;
+          const dedupeDestId = validTopicId ? `${dest.chatId}#${validTopicId}` : dest.chatId;
+
+          const msgKey = buildMsgKey("tg", dedupeDestId, normIncoming, msgUniqueId);
           const contentKey = contentDedupeMs
-            ? buildContentKey("tg", dest.chatId, finalText, totalMediaBytes)
+            ? buildContentKey("tg", dedupeDestId, finalText, totalMediaBytes)
             : null;
           if (!this.dedupeStore.tryAcquire(msgKey)) {
-            this.emitLog("info", `[Dedupe] Bỏ qua tin trùng tới TG ${dest.chatId}`);
+            this.emitLog("info", `[Dedupe] Bỏ qua tin trùng tới TG ${dedupeDestId}`);
             continue;
           }
           if (contentKey && !this.dedupeStore.tryAcquire(contentKey, contentDedupeMs)) {
             this.dedupeStore.release(msgKey);
-            this.emitLog("info", `[Dedupe] Bỏ qua nội dung trùng tới TG ${dest.chatId}`);
+            this.emitLog("info", `[Dedupe] Bỏ qua nội dung trùng tới TG ${dedupeDestId}`);
             continue;
           }
 
@@ -820,19 +870,20 @@ class TelegramManager {
               files: filesForRule,
               text: finalText,
               entities: sendEntities,
+              topicId: validTopicId,
             });
             this.dedupeStore.commit(msgKey);
             if (contentKey) this.dedupeStore.commit(contentKey);
             this.emitLog(
               "info",
-              `[${srcLabel} → TG:${this._getLabel(sendAccId)}] "${rule.name || chatId}" → ${dest.chatId} (${filesForRule.length} tệp)`
+              `[${srcLabel} → TG:${this._getLabel(sendAccId)}] "${rule.name || chatId}" → ${dedupeDestId} (${filesForRule.length} tệp)`
             );
           } catch (tgErr) {
             this.dedupeStore.release(msgKey);
             if (contentKey) this.dedupeStore.release(contentKey);
             this.emitLog(
               "error",
-              `[TG → TG] Lỗi gửi tới ${dest.chatId}: ${tgErr.message || tgErr}`
+              `[TG → TG] Lỗi gửi tới ${dedupeDestId}: ${tgErr.message || tgErr}`
             );
           }
         }
@@ -888,20 +939,23 @@ class TelegramManager {
     }
   }
 
-  // Gửi tin nhắn/tệp tới đích Telegram và tự làm mới entity cache 1 lần nếu thiếu entity
-  async _sendTgWithRetry(client, target, { files, text, entities }) {
+  // Gửi tin nhắn/tệp tới đích Telegram (hỗ trợ Forum Topic qua replyTo) và tự làm mới entity cache 1 lần
+  async _sendTgWithRetry(client, target, { files, text, entities, topicId = 0 }) {
     /** Thực hiện gọi API sendFile hoặc sendMessage tới đích Telegram. */
     const doSend = async () => {
+      const replyOpts = topicId > 0 ? { replyTo: topicId } : {};
       if (files.length > 0) {
         await client.sendFile(target, {
           file: files.length === 1 ? files[0] : files,
           caption: text,
           formattingEntities: entities,
+          ...replyOpts,
         });
       } else {
         await client.sendMessage(target, {
           message: text,
           formattingEntities: entities,
+          ...replyOpts,
         });
       }
     };

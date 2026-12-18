@@ -288,6 +288,16 @@ app.get("/api/tg/accounts/:id/chats", async (req, res) => {
   }
 });
 
+app.get("/api/tg/accounts/:id/topics", async (req, res) => {
+  try {
+    const chatId = String(req.query.chatId || "").trim();
+    const topics = chatId ? await tgManager.listTopics(req.params.id, chatId) : [];
+    res.json({ ok: true, topics });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message || String(err) });
+  }
+});
+
 // --- Zalo Multi-Account APIs ---
 app.post("/api/zalo/accounts", (req, res) => {
   const acc = zaloManager.addAccount(req.body?.label);
