@@ -44,6 +44,7 @@ function createDefaultConfig() {
   return {
     version: 2,
     relayRunning: false,
+    blockWeekendVn: false,
     tgAccounts: [
       {
         id: "tg_1",
@@ -130,6 +131,7 @@ function normalizeConfig(raw) {
   return {
     version: 2,
     relayRunning: Boolean(raw.relayRunning),
+    blockWeekendVn: Boolean(raw.blockWeekendVn),
     tgAccounts: Array.isArray(raw.tgAccounts) ? raw.tgAccounts : [],
     zaloAccounts: Array.isArray(raw.zaloAccounts) ? raw.zaloAccounts : [],
     rules: Array.isArray(raw.rules) ? raw.rules : [],

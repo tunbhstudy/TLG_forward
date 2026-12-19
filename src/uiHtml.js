@@ -294,6 +294,12 @@ const UI_HTML = `<!DOCTYPE html>
           <button class="primary" onclick="saveRules()">Lưu cấu hình</button>
         </div>
       </div>
+      <div class="row" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
+        <label class="check-line" style="margin:0;">
+          <input id="chkBlockWeekendVn" type="checkbox" onchange="toggleWeekendBlock(this.checked)" />
+          <span><b>Cấm chuyển tiếp vào Thứ 7 &amp; Chủ Nhật (giờ VN GMT+7)</b> — tích để tạm nghỉ cuối tuần cho tất cả các luồng, bỏ tích để fw bình thường</span>
+        </label>
+      </div>
     </div>
     <div id="rulesContainer"></div>
   </div>
@@ -510,6 +516,10 @@ function renderHeader() {
 
   if (state.config?.dataDir) {
     document.getElementById("dataDirLbl").textContent = "Thư mục lưu cấu hình: " + state.config.dataDir;
+  }
+  const chkWeekend = document.getElementById("chkBlockWeekendVn");
+  if (chkWeekend) {
+    chkWeekend.checked = Boolean(state.config?.blockWeekendVn);
   }
   const dedupeLbl = document.getElementById("dedupeLbl");
   if (dedupeLbl) {
@@ -1270,6 +1280,20 @@ function updateListStats() {
   const tgTotal = Object.values(tgChatsByAcc).reduce((s, arr) => s + arr.length, 0);
   const zTotal = Object.values(zaloGroupsByAcc).reduce((s, arr) => s + arr.length, 0);
   document.getElementById("listStats").textContent = "Đã tải: " + tgTotal + " hội thoại TG | " + zTotal + " nhóm Zalo";
+}
+
+/** Bật hoặc tắt chế độ cấm chuyển tiếp vào Thứ 7 & Chủ Nhật (giờ VN GMT+7). */
+async function toggleWeekendBlock(enabled) {
+  try {
+    await api("/api/settings/weekend", "POST", { blockWeekendVn: Boolean(enabled) });
+    showToast(
+      enabled
+        ? "Đã bật cấm chuyển tiếp Thứ 7 & Chủ Nhật (giờ VN)"
+        : "Đã cho phép chuyển tiếp cả Thứ 7 & Chủ Nhật"
+    );
+  } catch (e) {
+    showToast("Lỗi lưu lịch cuối tuần: " + e.message);
+  }
 }
 
 /** Bật hoặc tắt trạng thái chuyển tiếp toàn cục. */

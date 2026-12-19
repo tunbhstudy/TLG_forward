@@ -163,6 +163,7 @@ function buildStatusPayload(user = null) {
     currentUser: user || undefined,
     config: {
       relayRunning: appConfig.relayRunning,
+      blockWeekendVn: Boolean(appConfig.blockWeekendVn),
       rules: appConfig.rules || [],
       dataDir: cloudDb.enabled ? "Neon Postgres (Cloud)" : DATA_DIR,
     },
@@ -491,6 +492,19 @@ app.post("/api/relay/toggle", (req, res) => {
   const active = Boolean(req.body?.active);
   tgManager.setRelayActive(active);
   res.json({ ok: true, relayActive: tgManager.relayActive });
+});
+
+app.post("/api/settings/weekend", (req, res) => {
+  appConfig.blockWeekendVn = Boolean(req.body?.blockWeekendVn);
+  saveConfig(appConfig);
+  emitLog(
+    "info",
+    appConfig.blockWeekendVn
+      ? "[Schedule] ĐÃ BẬT cấm chuyển tiếp vào Thứ 7 & Chủ Nhật (giờ VN)"
+      : "[Schedule] ĐÃ TẮT cấm cuối tuần (chuyển tiếp cả Thứ 7 & Chủ Nhật)"
+  );
+  emitStatus();
+  res.json({ ok: true, blockWeekendVn: appConfig.blockWeekendVn });
 });
 
 app.post("/api/logs/clear", (_req, res) => {

@@ -12,6 +12,15 @@ const { Album } = require("telegram/events/Album");
 const { buildMsgKey, buildContentKey } = require("./dedupe");
 
 /**
+ * Kiểm tra thời điểm hiện tại (theo múi giờ Việt Nam GMT+7) có rơi vào Thứ 7 (6) hoặc Chủ Nhật (0) hay không.
+ */
+function isVietnamWeekend(now = new Date()) {
+  const vnDate = new Date(now.getTime() + 7 * 60 * 60 * 1000);
+  const day = vnDate.getUTCDay();
+  return day === 0 || day === 6;
+}
+
+/**
  * Chuẩn hóa ID nhóm/kênh Telegram (bỏ tiền tố -100 hoặc -) để so khớp nhất quán.
  */
 function normalizeChatId(id) {
@@ -260,6 +269,7 @@ class TelegramManager {
     this.runtimes = new Map();
     this.relayActive = false;
     this._lastPausedLogTs = 0;
+    this._lastWeekendLogTs = 0;
     this._pollTimer = null;
     this._polling = false;
     this._lastSeenMsgId = new Map();
@@ -591,6 +601,9 @@ class TelegramManager {
           const maxId = Math.max(...fresh.map((m) => Number(m.id)));
           this._lastSeenMsgId.set(item.key, maxId);
 
+          // Nếu đang nghỉ cuối tuần giờ VN, vẫn cập nhật mốc maxId để sang Thứ 2 không xả lại tin cũ
+          if (cfg.blockWeekendVn && isVietnamWeekend()) continue;
+
           const batches = this._groupMessagesForDispatch(fresh);
           for (const batch of batches) {
             await this._handleMessages(item.accountId, batch, item.sourceId);
@@ -786,6 +799,19 @@ class TelegramManager {
         this.emitLog(
           "warn",
           `[Relay] Có tin mới ở nhóm nguồn (${chatId}) nhưng đang TẠM DỪNG — hãy bấm nút "Bắt đầu chạy" ở góc trên phải`
+        );
+      }
+      return;
+    }
+
+    // Bỏ qua toàn bộ tin nhắn nếu đang bật cấm chuyển tiếp vào Thứ 7 & Chủ Nhật (giờ VN GMT+7)
+    if (cfg.blockWeekendVn && isVietnamWeekend()) {
+      const now = Date.now();
+      if (now - this._lastWeekendLogTs > 60000) {
+        this._lastWeekendLogTs = now;
+        this.emitLog(
+          "info",
+          "[Schedule] Đang bật cấm chuyển tiếp Thứ 7 & Chủ Nhật (giờ VN) — bỏ qua tin nhắn cuối tuần"
         );
       }
       return;
@@ -1104,4 +1130,5 @@ module.exports = {
   matchesKeywordFilter,
   extractReplyToMsgId,
   formatReplyQuote,
+  isVietnamWeekend,
 };
